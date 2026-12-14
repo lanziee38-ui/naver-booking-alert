@@ -23,6 +23,7 @@ with sync_playwright() as p:
     blocked_words = [
         "예약 가능한 시간이 없습니다",
         "매진되어 예약 할 수 없습니다"
+        "매진"
     ]
 
     available = True
