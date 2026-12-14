@@ -20,7 +20,14 @@ with sync_playwright() as p:
 
     browser.close()
 
-    available = "매진" not in text
+    days = ["18", "19", "20", "21", "22", "23", "24", "25"]
+
+    available = False
+
+    for day in days:
+        if f"{day}\n매진" not in text:
+            available = True
+            break
 
     if available:
         requests.post(
