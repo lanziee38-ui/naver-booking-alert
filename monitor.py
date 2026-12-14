@@ -16,6 +16,8 @@ with sync_playwright() as p:
 
     text = page.locator("body").inner_text()
 
+    print(text[:3000])
+
     browser.close()
 
     blocked_words = [
