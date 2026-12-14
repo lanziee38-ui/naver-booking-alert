@@ -20,17 +20,7 @@ with sync_playwright() as p:
 
     browser.close()
 
-    blocked_words = [
-        "예약 가능한 시간이 없습니다",
-        "매진되어 예약 할 수 없습니다",
-        "매진"
-    ]
-
-    available = True
-
-    for word in blocked_words:
-        if word in text:
-            available = False
+    available = "매진" not in text
 
     if available:
         requests.post(
