@@ -1,24 +1,45 @@
-from playwright.sync_api import sync_playwright
-import requests
 import os
-import re
+import json
+import requests
+from datetime import datetime, date
+from zoneinfo import ZoneInfo
 
-# 텔레그램 설정
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# 네이버 예약 주소
-URL = (
+API_URL = "https://m.booking.naver.com/graphql"
+
+BOOKING_URL = (
     "https://m.booking.naver.com/booking/12/"
     "bizes/1595334/items/8311623"
-    "?area=bmp&lang=ko&map-search=1"
-    "&service-target=map-pc"
-    "&startDateTime=2026-12-21T00%3A00%3A00%2B09%3A00"
-    "&theme=place"
 )
 
-# 감시 날짜
-DAYS = list(range(18, 26))
+BUSINESS_ID = "1595334"
+ITEM_ID = "8311623"
+
+START_DATE = date(2026, 12, 19)
+END_DATE = date(2026, 12, 25)
+
+STATE_FILE = "reservation_state.json"
+
+QUERY = """
+query hourlySchedule($scheduleParams: ScheduleParams) {
+  schedule(input: $scheduleParams) {
+    bizItemSchedule {
+      hourly {
+        unitStartDateTime
+        unitStartTime
+        unitStock
+        bookingCount
+        occupiedBookingCount
+        stock
+        isSaleDay
+        isUnitSaleDay
+      }
+    }
+  }
+}
+"""
 
 
 def send_telegram(message):
@@ -33,123 +54,83 @@ def send_telegram(message):
     response.raise_for_status()
 
 
-def check_reservation():
-
-    with sync_playwright() as p:
-
-        browser = p.chromium.launch(headless=True)
-
-        try:
-            page = browser.new_page(
-                locale="ko-KR",
-                timezone_id="Asia/Seoul"
-            )
-
-            page.goto(
-                URL,
-                wait_until="domcontentloaded",
-                timeout=60000
-            )
-
-            page.wait_for_timeout(5000)
-
-            text = page.locator("body").inner_text()
-
-            print("===== 페이지 내용 =====")
-            print(text[:3000])
-            print("======================")
-
-            # 1. 로그인 화면 확인
-            if (
-                "ID or phone number" in text
-                and "Password" in text
-            ):
-                print("로그인 화면 감지")
-                print("예약 상태 확인 불가")
-                return
-
-            # 2. 예약창 운영 중지 확인
-            closed_words = [
-                "운영하지 않는 예약 페이지",
-                "예약 페이지를 운영하지 않습니다",
-                "현재 예약을 진행하지 않습니다"
-            ]
-
-            for word in closed_words:
-                if word in text:
-                    print("예약창 닫힘")
-                    return
-
-            # 3. 날짜별 상태 확인
-            lines = [
-                line.strip()
-                for line in text.splitlines()
-                if line.strip()
-            ]
-
-            available_days = []
-            checked_days = []
-
-            for index, line in enumerate(lines):
-
-                if not re.fullmatch(
-                    r"(18|19|20|21|22|23|24|25)",
-                    line
-                ):
-                    continue
-
-                day = int(line)
-
-                next_lines = lines[index + 1:index + 3]
-                status = " ".join(next_lines)
-
-                if "매진" in status:
-                    checked_days.append(day)
-
-                elif re.search(
-                    r"예약\s*가능|잔여\s*\d+|예약하기",
-                    status
-                ):
-                    available_days.append(day)
-
-            # 4. 결과 확인
-            if available_days:
-
-                dates = ", ".join(
-                    f"12월 {day}일"
-                    for day in sorted(set(available_days))
-                )
-
-                message = (
-                    "🔥 예약 가능 표시 발견!\n\n"
-                    f"날짜: {dates}\n\n"
-                    "예약창에서 실제 예약 가능 여부를 확인하세요.\n\n"
-                    f"{URL}"
-                )
-
-                send_telegram(message)
-
-                print("텔레그램 알림 전송 완료")
-
-            elif checked_days:
-
-                print("확인된 날짜는 매진 상태")
-                print("알림 전송 안 함")
-
-            else:
-
-                print("예약 상태 확인 불가")
-                print("알림 전송 안 함")
-
-        finally:
-            browser.close()
-
-
-if __name__ == "__main__":
-
+def load_state():
     try:
-        check_reservation()
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {"slots": []}
 
-    except Exception as e:
-        print(f"오류 발생: {e}")
-        raise
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+
+
+def check_date(session, target_date, now):
+    date_str = target_date.isoformat()
+
+    payload = {
+        "operationName": "hourlySchedule",
+        "query": QUERY,
+        "variables": {
+            "scheduleParams": {
+                "businessId": BUSINESS_ID,
+                "bizItemId": ITEM_ID,
+                "startDateTime": f"{date_str}T00:00:00",
+                "endDateTime": f"{date_str}T23:59:59"
+            }
+        }
+    }
+
+    response = session.post(
+        API_URL,
+        json=payload,
+        timeout=20
+    )
+    response.raise_for_status()
+
+    data = response.json()
+
+    if data.get("errors"):
+        raise ValueError(str(data["errors"]))
+
+    schedule = data.get("data", {}).get("schedule")
+
+    if not isinstance(schedule, dict):
+        raise ValueError("예약 일정 데이터 없음")
+
+    biz_schedule = schedule.get("bizItemSchedule")
+
+    if not isinstance(biz_schedule, dict):
+        raise ValueError("상품 일정 데이터 없음")
+
+    hourly = biz_schedule.get("hourly")
+
+    if not isinstance(hourly, list):
+        raise ValueError("회차 데이터 없음")
+
+    available = []
+
+    for item in hourly:
+        if not item.get("isSaleDay", False):
+            continue
+
+        if not item.get("isUnitSaleDay", False):
+            continue
+
+        start = item.get("unitStartDateTime")
+
+        if not start:
+            continue
+
+        slot_time = datetime.fromisoformat(
+            start.replace("Z", "+00:00")
+        ).astimezone(ZoneInfo("Asia/Seoul"))
+
+        if slot_time <= now:
+            continue
+
+        stock = item.get("stock")
+        booked = item.get("bookingCount")
+        occupied = item.get("occupiedBookingCount
