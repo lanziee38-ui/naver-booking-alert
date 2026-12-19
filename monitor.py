@@ -133,4 +133,4 @@ def check_date(session, target_date, now):
 
         stock = item.get("stock")
         booked = item.get("bookingCount")
-        occupied = item.get("occupiedBookingCount
+        occupied = item.get("occupiedBookingCount")
