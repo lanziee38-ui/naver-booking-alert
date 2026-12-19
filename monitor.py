@@ -4,6 +4,8 @@ import requests
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
+print("===== 예약 감시 프로그램 시작 =====", flush=True)
+
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
@@ -21,6 +23,8 @@ START_DATE = date(2026, 12, 19)
 END_DATE = date(2026, 12, 25)
 
 STATE_FILE = "reservation_state.json"
+
+KST = ZoneInfo("Asia/Seoul")
 
 QUERY = """
 query hourlySchedule($scheduleParams: ScheduleParams) {
@@ -57,17 +61,24 @@ def send_telegram(message):
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {"slots": []}
+            data = json.load(f)
+            return set(data.get("slots", []))
+    except (FileNotFoundError, ValueError, TypeError):
+        return set()
 
 
-def save_state(state):
+def save_state(slots):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
+        json.dump(
+            {"slots": sorted(slots)},
+            f,
+            ensure_ascii=False,
+            indent=2
+        )
 
 
 def check_date(session, target_date, now):
+
     date_str = target_date.isoformat()
 
     payload = {
@@ -88,12 +99,13 @@ def check_date(session, target_date, now):
         json=payload,
         timeout=20
     )
+
     response.raise_for_status()
 
     data = response.json()
 
     if data.get("errors"):
-        raise ValueError(str(data["errors"]))
+        raise ValueError(str(data["errors"])[:300])
 
     schedule = data.get("data", {}).get("schedule")
 
@@ -113,6 +125,7 @@ def check_date(session, target_date, now):
     available = []
 
     for item in hourly:
+
         if not item.get("isSaleDay", False):
             continue
 
@@ -126,7 +139,12 @@ def check_date(session, target_date, now):
 
         slot_time = datetime.fromisoformat(
             start.replace("Z", "+00:00")
-        ).astimezone(ZoneInfo("Asia/Seoul"))
+        )
+
+        if slot_time.tzinfo is None:
+            slot_time = slot_time.replace(tzinfo=KST)
+
+        slot_time = slot_time.astimezone(KST)
 
         if slot_time <= now:
             continue
@@ -134,3 +152,162 @@ def check_date(session, target_date, now):
         stock = item.get("stock")
         booked = item.get("bookingCount")
         occupied = item.get("occupiedBookingCount")
+
+        values = (stock, booked, occupied)
+
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in values
+        ):
+            continue
+
+        remaining = stock - booked - occupied
+
+        if remaining > 0:
+
+            available.append({
+                "id": slot_time.isoformat(),
+                "date": slot_time.strftime("%Y-%m-%d"),
+                "time": slot_time.strftime("%H:%M"),
+                "remaining": remaining
+            })
+
+    return available
+
+
+def main():
+
+    print("===== main 함수 실행 =====", flush=True)
+
+    now = datetime.now(KST)
+
+    print("현재 한국시간:", now, flush=True)
+
+    old_slots = load_state()
+    current_slots = set()
+    new_alerts = []
+    failed_dates = set()
+
+    session = requests.Session()
+
+    session.headers.update({
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0"
+    })
+
+    start = max(now.date(), START_DATE)
+
+    if start > END_DATE:
+        print("감시 기간이 종료되었습니다.", flush=True)
+        save_state(old_slots)
+        return
+
+    current_date = start
+
+    while current_date <= END_DATE:
+
+        print(
+            f"\n===== {current_date} 조회 시작 =====",
+            flush=True
+        )
+
+        try:
+            slots = check_date(
+                session,
+                current_date,
+                now
+            )
+
+            print(
+                f"{current_date}: 잔여석 있는 회차 {len(slots)}개",
+                flush=True
+            )
+
+            for slot in slots:
+
+                slot_id = slot["id"]
+
+                current_slots.add(slot_id)
+
+                print(
+                    f"잔여석 발견: {slot['date']} "
+                    f"{slot['time']} "
+                    f"{slot['remaining']}석",
+                    flush=True
+                )
+
+                if slot_id not in old_slots:
+                    new_alerts.append(slot)
+
+        except Exception as e:
+
+            failed_dates.add(current_date.isoformat())
+
+            print(
+                f"{current_date}: 조회 실패 - {e}",
+                flush=True
+            )
+
+        current_date = date.fromordinal(
+            current_date.toordinal() + 1
+        )
+
+    # 조회 실패한 날짜의 이전 상태 보존
+    for slot_id in old_slots:
+        if slot_id[:10] in failed_dates:
+            current_slots.add(slot_id)
+
+    if new_alerts:
+
+        lines = [
+            "🔥 네이버 예약 잔여석 발견!",
+            ""
+        ]
+
+        for slot in new_alerts:
+            lines.append(
+                f"📅 {slot['date']} "
+                f"🕐 {slot['time']} "
+                f"잔여 {slot['remaining']}석"
+            )
+
+        lines.extend([
+            "",
+            "⚠️ API 기준 잔여석입니다.",
+            "실제 예약 가능 여부는 확인이 필요합니다.",
+            "",
+            BOOKING_URL
+        ])
+
+        send_telegram("\n".join(lines))
+
+        print(
+            "텔레그램 알림 전송 완료",
+            flush=True
+        )
+
+    else:
+        print(
+            "새롭게 발견된 잔여석 없음",
+            flush=True
+        )
+
+    save_state(current_slots)
+
+    if failed_dates:
+        print(
+            "일부 날짜 조회 실패:",
+            sorted(failed_dates),
+            flush=True
+        )
+
+    print(
+        "===== 예약 감시 완료 =====",
+        flush=True
+    )
+
+
+if __name__ == "__main__":
+    print("===== 프로그램 진입 확인 =====", flush=True)
+    main()
