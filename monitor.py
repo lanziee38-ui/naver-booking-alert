@@ -103,11 +103,35 @@ def parse_page_state(html_text, resolved_url=""):
 
 def check_page(session):
     try:
-        response = session.get(URL, timeout=20, allow_redirects=True)
+        response = session.get(
+            URL,
+            timeout=20,
+            allow_redirects=True
+        )
+
+        print("===== 예약창 진단 =====", flush=True)
+        print("HTTP 상태:", response.status_code, flush=True)
+        print("최종 주소:", response.url, flush=True)
+        print("HTML 크기:", len(response.content), flush=True)
+
+        html = response.text
+
+        print("예약 설정값 존재:", "bookableSettingJson" in html)
+        print("isOpened 존재:", '"isOpened"' in html)
+        print("운영중지 문구 존재:", "운영하지 않는 예약 페이지" in html)
+        print("Apollo 데이터 존재:", "__APOLLO_STATE__" in html)
+
+        print("======================", flush=True)
+
         response.raise_for_status()
-        return parse_page_state(response.text, response.url)
-    except requests.RequestException as exc:
-        return "UNKNOWN", f"페이지 요청 실패: {type(exc).__name__}"
+
+        return parse_page_state(
+            html,
+            response.url
+        )
+
+    except requests.RequestException as e:
+        return "UNKNOWN", f"페이지 요청 실패: {type(e).__name__}"
 
 
 def check_slots(session, target_date, now):
