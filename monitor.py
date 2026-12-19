@@ -1,33 +1,29 @@
-import os
+"""Naver Booking public-state and availability monitor.
+
+Only reports observed public page signals, never treats API stock as a guaranteed booking.
+"""
 import json
-import requests
-from datetime import datetime, date
+import os
+import re
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-print("===== 예약 감시 프로그램 시작 =====", flush=True)
-
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-
-API_URL = "https://m.booking.naver.com/graphql"
-
-BOOKING_URL = (
-    "https://m.booking.naver.com/booking/12/"
-    "bizes/1595334/items/8311623"
-)
-
-BUSINESS_ID = "1595334"
-ITEM_ID = "8311623"
-
-START_DATE = date(2026, 12, 19)
-END_DATE = date(2026, 12, 25)
-
-STATE_FILE = "reservation_state.json"
+import requests
 
 KST = ZoneInfo("Asia/Seoul")
-
-QUERY = """
-query hourlySchedule($scheduleParams: ScheduleParams) {
+START_DATE = date(2026, 12, 19)
+END_DATE = date(2026, 12, 25)
+BUSINESS_ID = "1595334"
+ITEM_ID = "8311623"
+URL = (
+    "https://m.booking.naver.com/booking/12/bizes/1595334/items/8311623"
+    "?area=bmp&lang=ko&map-search=1&service-target=map-pc"
+    "&startDateTime=2026-12-21T00%3A00%3A00%2B09%3A00&theme=place"
+)
+API_URL = "https://m.booking.naver.com/graphql"
+STATE_FILE = Path("reservation_state.json")
+QUERY = """query hourlySchedule($scheduleParams: ScheduleParams) {
   schedule(input: $scheduleParams) {
     bizItemSchedule {
       hourly {
@@ -42,272 +38,210 @@ query hourlySchedule($scheduleParams: ScheduleParams) {
       }
     }
   }
-}
-"""
+}"""
 
 
-def send_telegram(message):
-    response = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={
-            "chat_id": CHAT_ID,
-            "text": message
-        },
-        timeout=20
-    )
-    response.raise_for_status()
+def session_factory():
+    session = requests.Session()
+    session.headers.update({
+        "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+        "User-Agent": "Mozilla/5.0 (compatible; ReservationStatusMonitor/1.0)",
+    })
+    return session
 
 
-def load_state():
+def read_state():
+    if not STATE_FILE.exists():
+        return {"initialized": False, "stocks": {}, "last_known_page": None}
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return set(data.get("slots", []))
-    except (FileNotFoundError, ValueError, TypeError):
-        return set()
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("stocks"), dict):
+            return {
+                "initialized": bool(raw.get("initialized", False)),
+                "stocks": raw["stocks"],
+                "last_known_page": raw.get("last_known_page"),
+            }
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"initialized": False, "stocks": {}, "last_known_page": None}
 
 
-def save_state(slots):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(
-            {"slots": sorted(slots)},
-            f,
-            ensure_ascii=False,
-            indent=2
-        )
+def write_state(state):
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
 
 
-def check_date(session, target_date, now):
+def parse_page_state(html_text, resolved_url=""):
+    """OPEN_SIGNAL / CLOSED_SIGNAL / UNKNOWN. Do not equate raw stock with openness."""
+    if "nid.naver.com" in resolved_url or (
+        "ID or phone number" in html_text and "Password" in html_text
+    ):
+        return "UNKNOWN", "로그인 화면"
+    if any(word in html_text for word in (
+        "운영하지 않는 예약 페이지", "예약 페이지를 운영하지 않습니다",
+        "현재 예약을 진행하지 않습니다", "운영하지 않는 예약페이지",
+    )):
+        return "CLOSED_SIGNAL", "운영 중지 안내문 확인"
+    match = re.search(r'"bookableSettingJson"\s*:\s*(\{[^{}]*\})', html_text)
+    if not match:
+        return "UNKNOWN", "공개 예약 설정값 없음"
+    try:
+        settings = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return "UNKNOWN", "예약 설정 파싱 실패"
+    if settings.get("isPaused") is True or settings.get("isOpened") is False:
+        return "CLOSED_SIGNAL", "예약 중지/미오픈 설정값"
+    if settings.get("isPaused") is False and settings.get("isOpened") is True:
+        # SSR tenant business data absence means we cannot assert an open page.
+        if re.search(r'"business\([^\n]*?\)"\s*:\s*null', html_text):
+            return "UNKNOWN", "사업장 상태값 없음"
+        return "OPEN_SIGNAL", "공개 설정값으로 오픈 신호 확인 (예약 확정 아님)"
+    return "UNKNOWN", "오픈 여부 불명확"
 
-    date_str = target_date.isoformat()
 
-    payload = {
+def check_page(session):
+    try:
+        response = session.get(URL, timeout=20, allow_redirects=True)
+        response.raise_for_status()
+        return parse_page_state(response.text, response.url)
+    except requests.RequestException as exc:
+        return "UNKNOWN", f"페이지 요청 실패: {type(exc).__name__}"
+
+
+def check_slots(session, target_date, now):
+    dt = target_date.isoformat()
+    data = {
         "operationName": "hourlySchedule",
         "query": QUERY,
-        "variables": {
-            "scheduleParams": {
-                "businessId": BUSINESS_ID,
-                "bizItemId": ITEM_ID,
-                "startDateTime": f"{date_str}T00:00:00",
-                "endDateTime": f"{date_str}T23:59:59"
-            }
-        }
+        "variables": {"scheduleParams": {
+            "businessId": BUSINESS_ID,
+            "bizItemId": ITEM_ID,
+            "startDateTime": f"{dt}T00:00:00",
+            "endDateTime": f"{dt}T23:59:59",
+        }},
     }
-
-    response = session.post(
-        API_URL,
-        json=payload,
-        timeout=20
-    )
-
+    response = session.post(API_URL, json=data, timeout=20)
     response.raise_for_status()
-
-    data = response.json()
-
-    if data.get("errors"):
-        raise ValueError(str(data["errors"])[:300])
-
-    schedule = data.get("data", {}).get("schedule")
-
-    if not isinstance(schedule, dict):
-        raise ValueError("예약 일정 데이터 없음")
-
-    biz_schedule = schedule.get("bizItemSchedule")
-
-    if not isinstance(biz_schedule, dict):
-        raise ValueError("상품 일정 데이터 없음")
-
-    hourly = biz_schedule.get("hourly")
-
+    payload = response.json()
+    if payload.get("errors"):
+        raise ValueError("GraphQL 오류: " + str(payload["errors"])[:180])
+    schedule = ((payload.get("data") or {}).get("schedule") or {})
+    hourly = ((schedule.get("bizItemSchedule") or {}).get("hourly"))
     if not isinstance(hourly, list):
-        raise ValueError("회차 데이터 없음")
-
-    available = []
-
+        raise ValueError("hourly 데이터가 없음")
+    slots = {}
     for item in hourly:
-
-        if not item.get("isSaleDay", False):
+        if not isinstance(item, dict):
             continue
-
-        if not item.get("isUnitSaleDay", False):
+        if item.get("isSaleDay") is not True or item.get("isUnitSaleDay") is not True:
             continue
-
-        start = item.get("unitStartDateTime")
-
-        if not start:
+        raw_time = item.get("unitStartDateTime")
+        if not isinstance(raw_time, str):
             continue
-
-        slot_time = datetime.fromisoformat(
-            start.replace("Z", "+00:00")
-        )
-
-        if slot_time.tzinfo is None:
-            slot_time = slot_time.replace(tzinfo=KST)
-
-        slot_time = slot_time.astimezone(KST)
-
-        if slot_time <= now:
+        try:
+            started = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        except ValueError:
             continue
-
-        stock = item.get("stock")
-        booked = item.get("bookingCount")
-        occupied = item.get("occupiedBookingCount")
-
-        values = (stock, booked, occupied)
-
-        if not all(
-            isinstance(value, int) and not isinstance(value, bool)
-            for value in values
-        ):
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=KST)
+        started = started.astimezone(KST)
+        if started <= now or started.date() != target_date:
             continue
+        counts = [item.get(field) for field in (
+            "stock", "bookingCount", "occupiedBookingCount"
+        )]
+        if not all(type(x) is int and x >= 0 for x in counts):
+            continue
+        remaining = max(0, counts[0] - counts[1] - counts[2])
+        slots[started.isoformat()] = remaining
+    return slots
 
-        remaining = stock - booked - occupied
 
-        if remaining > 0:
-
-            available.append({
-                "id": slot_time.isoformat(),
-                "date": slot_time.strftime("%Y-%m-%d"),
-                "time": slot_time.strftime("%H:%M"),
-                "remaining": remaining
-            })
-
-    return available
+def notify(message):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        raise RuntimeError("Application secrets TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID가 없습니다")
+    response = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={"chat_id": chat, "text": message}, timeout=20,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if result.get("ok") is not True:
+        raise RuntimeError("텔레그램 응답 오류")
 
 
 def main():
-
-    print("===== main 함수 실행 =====", flush=True)
-
     now = datetime.now(KST)
+    print("시작:", now.isoformat(), flush=True)
+    previous = read_state()
+    session = session_factory()
+    page_status, page_reason = check_page(session)
+    print("예약창:", page_status, "-", page_reason, flush=True)
 
-    print("현재 한국시간:", now, flush=True)
+    # Preserve last reliable open/closed signal through periods of UNKNOWN.
+    previous_known = previous["last_known_page"]
+    new_known = previous_known
+    if page_status != "UNKNOWN":
+        new_known = page_status
 
-    old_slots = load_state()
-    current_slots = set()
-    new_alerts = []
-    failed_dates = set()
-
-    session = requests.Session()
-
-    session.headers.update({
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0"
-    })
-
-    start = max(now.date(), START_DATE)
-
-    if start > END_DATE:
-        print("감시 기간이 종료되었습니다.", flush=True)
-        save_state(old_slots)
-        return
-
-    current_date = start
-
-    while current_date <= END_DATE:
-
-        print(
-            f"\n===== {current_date} 조회 시작 =====",
-            flush=True
-        )
-
-        try:
-            slots = check_date(
-                session,
-                current_date,
-                now
-            )
-
-            print(
-                f"{current_date}: 잔여석 있는 회차 {len(slots)}개",
-                flush=True
-            )
-
-            for slot in slots:
-
-                slot_id = slot["id"]
-
-                current_slots.add(slot_id)
-
-                print(
-                    f"잔여석 발견: {slot['date']} "
-                    f"{slot['time']} "
-                    f"{slot['remaining']}석",
-                    flush=True
-                )
-
-                if slot_id not in old_slots:
-                    new_alerts.append(slot)
-
-        except Exception as e:
-
-            failed_dates.add(current_date.isoformat())
-
-            print(
-                f"{current_date}: 조회 실패 - {e}",
-                flush=True
-            )
-
-        current_date = date.fromordinal(
-            current_date.toordinal() + 1
-        )
-
-    # 조회 실패한 날짜의 이전 상태 보존
-    for slot_id in old_slots:
-        if slot_id[:10] in failed_dates:
-            current_slots.add(slot_id)
-
-    if new_alerts:
-
-        lines = [
-            "🔥 네이버 예약 잔여석 발견!",
-            ""
-        ]
-
-        for slot in new_alerts:
-            lines.append(
-                f"📅 {slot['date']} "
-                f"🕐 {slot['time']} "
-                f"잔여 {slot['remaining']}석"
-            )
-
-        lines.extend([
-            "",
-            "⚠️ API 기준 잔여석입니다.",
-            "실제 예약 가능 여부는 확인이 필요합니다.",
-            "",
-            BOOKING_URL
-        ])
-
-        send_telegram("\n".join(lines))
-
-        print(
-            "텔레그램 알림 전송 완료",
-            flush=True
-        )
-
+    old = previous["stocks"]
+    updated = dict(old)
+    increases = []
+    succeeded = 0
+    for_rest = []
+    if now.date() <= END_DATE:
+        start = max(START_DATE, now.date())
+        day = start
+        while day <= END_DATE:
+            try:
+                slots = check_slots(session, day, now)
+                succeeded += 1
+                # Clear only successfully fetched day; leave failures unchanged.
+                updated = {k: v for k, v in updated.items() if k[:10] != day.isoformat()}
+                updated.update(slots)
+                for slot_id, qty in slots.items():
+                    prev_qty = old.get(slot_id, 0)
+                    if previous["initialized"] and qty > prev_qty:
+                        increases.append((slot_id, prev_qty, qty))
+                print(f"{day}: 조회 성공, 모델상 잔여 >0 회차 {sum(v>0 for v in slots.values())}", flush=True)
+            except (requests.RequestException, ValueError, TypeError) as exc:
+                print(f"{day}: 조회 실패: {exc}", flush=True)
+                for_rest.append(day.isoformat())
+            day += timedelta(days=1)
     else:
-        print(
-            "새롭게 발견된 잔여석 없음",
-            flush=True
+        print("감시 대상 날짜 종료: 일정 조회 생략", flush=True)
+
+    messages = []
+    if page_status == "OPEN_SIGNAL" and (
+        previous_known == "CLOSED_SIGNAL" or not previous["initialized"]
+    ):
+        messages.append(
+            "🚨 예약창 오픈 신호 감지!\n"
+            "공개 설정값으로 확인했으며 실제 예약 가능 여부는 보장되지 않습니다.\n" + URL
         )
+    if increases:
+        lines = ["🎟️ API 기준 잔여 재고 증가 감지", "실제 예약 가능 여부는 별도로 확인해야 합니다."]
+        for slot_id, before, after in sorted(increases)[:25]:
+            display = datetime.fromisoformat(slot_id).strftime("12월 %d일 %H:%M")
+            lines.append(f"{display}: {before}석 → {after}석")
+        if len(increases) > 25:
+            lines.append(f"외 {len(increases)-25}개 회차")
+        lines.extend([f"예약창 관측 상태: {page_status}", URL])
+        messages.append("\n".join(lines))
+    for message in messages:
+        notify(message)
+        print("텔레그램 메시지 발송 완료", flush=True)
 
-    save_state(current_slots)
-
-    if failed_dates:
-        print(
-            "일부 날짜 조회 실패:",
-            sorted(failed_dates),
-            flush=True
-        )
-
-    print(
-        "===== 예약 감시 완료 =====",
-        flush=True
-    )
+    previous["last_known_page"] = new_known
+    previous["stocks"] = updated
+    previous["initialized"] = True
+    write_state(previous)
+    print(f"완료: 날짜 조회 성공={succeeded}, 실패={len(for_rest)}, 알림={len(messages)}", flush=True)
 
 
 if __name__ == "__main__":
-    print("===== 프로그램 진입 확인 =====", flush=True)
     main()
