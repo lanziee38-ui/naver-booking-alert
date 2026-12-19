@@ -2,7 +2,7 @@ name: Check Reservation
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: '2-57/5 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -12,33 +12,28 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
+          python-version: '3.11'
       - name: Install dependencies
-        run: pip install requests
-
-      - name: Restore reservation state
+        run: pip install -r requirements.txt
+      - name: Restore previous state
         uses: actions/cache/restore@v4
         with:
           path: reservation_state.json
-          key: reservation-state-${{ github.run_id }}
+          key: booking-state-v2-${{ github.run_id }}
           restore-keys: |
-            reservation-state-
-
-      - name: Check Reservation API
-        run: python monitor.py
+            booking-state-v2-
+      - name: Check booking and send alerts
+        run: python -u monitor.py
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
-      - name: Save reservation state
+      - name: Save current state
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: reservation_state.json
-          key: reservation-state-${{ github.run_id }}
+          key: booking-state-v2-${{ github.run_id }}
